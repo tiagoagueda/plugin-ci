@@ -1,0 +1,294 @@
+# The CI of a Postulo Python plugin, in one place (postulo/postulo#1170).
+#
+# Every plugin repository ran the same workflow, copied by hand seven times, and the copies
+# drifted: the audit was a step in some and a job in others, a weekly schedule ran the whole
+# suite in two, and a uv bump was about fifteen edits in eight repositories. A plugin's
+# workflow now checks the repository out and calls this action; what differs between
+# plugins is an input, never a copy.
+#
+# Two modes. `check` (the default) installs the plugin with Postulo and its test tools and
+# runs what a pull request must pass: lint, the catalogues, the tests, and on a tag the
+# release gate. `audit` reads the lock alone and looks every locked package up in the
+# advisory databases; it needs no install, so a plugin runs it as a job of its own and on a
+# schedule. README.md lists the inputs and shows the workflows.
+#
+# What this Forgejo does and does not do, as Postulo's own `.forgejo/workflows/ci.yml`
+# records it: a bare action name such as `actions/cache` resolves against the instance's
+# default actions host, which is why this action is called by its full address and why the
+# only actions it uses itself are the standard `actions/cache` ones; a step's
+# `timeout-minutes` is honoured and a job's is not. The steps of a composite action cannot
+# carry `timeout-minutes` (the action schema has no such key), so every command below that
+# reaches the network runs under coreutils' `timeout`, and the caller puts `timeout-minutes`
+# on the step that calls this action, which bounds the whole of it, the cache steps included.
+# The limits end a hang (a mirror that stalls without failing, postulo/postulo#1138); they
+# are not there to time a run.
+name: Postulo plugin CI
+description: >-
+  Install a Postulo plugin with uv (pinned and checked by hash) and run its lint,
+  catalogue checks, tests and release gate, or audit its locked dependencies.
+author: Postulo
+
+inputs:
+  mode:
+    description: >-
+      `check` installs the plugin and runs lint, the catalogues, the tests and (when asked)
+      the release gate; `audit` checks the locked dependencies against the advisory
+      databases without installing anything.
+    required: false
+    default: check
+  python-version:
+    description: The Python uv installs the plugin on (check mode).
+    required: false
+    default: "3.14"
+  system-packages:
+    description: >-
+      Debian packages installed before the plugin, separated by spaces (check mode). The
+      default is WeasyPrint's libraries, which Postulo's settings load through its PDF
+      backend; empty installs nothing.
+    required: false
+    default: libpango-1.0-0 libpangoft2-1.0-0 libharfbuzz0b libfontconfig1
+  extra-system-packages:
+    description: >-
+      Debian packages installed beside `system-packages`, for a plugin that needs more
+      (postulo-templates: `libharfbuzz-subset0`).
+    required: false
+    default: ""
+  sync-args:
+    description: >-
+      Further arguments to `uv sync --locked --python <python-version>`, such as
+      `--extra chromium`, separated by spaces.
+    required: false
+    default: ""
+  lint:
+    description: Run `ruff check` and `ruff format --check` (check mode).
+    required: false
+    default: "true"
+  catalogues:
+    description: >-
+      Run `postulo-messages extract --check`, `check` and `guard` (check mode). The guard
+      reads the history, so the checkout needs `fetch-depth: 0`.
+    required: false
+    default: "true"
+  weblate-gate:
+    description: >-
+      The languages Weblate's own pull request (head branch `weblate`) must leave
+      complete, separated by spaces, for `postulo-messages gate`; empty skips the gate.
+    required: false
+    default: fr-FR pt-PT
+  tests:
+    description: >-
+      Compile the catalogues and run `pytest` (check mode). The compiled `.mo` files are
+      not committed, so the tests need the compile first.
+    required: false
+    default: "true"
+  pytest-args:
+    description: Further arguments to that `pytest`, separated by spaces.
+    required: false
+    default: ""
+  release-gate:
+    description: >-
+      Run `pytest -m release` after the tests (check mode), the promises a published
+      version must keep. A plugin's `release.yml` sets it, on a tag.
+    required: false
+    default: "false"
+  cache:
+    description: >-
+      Keep uv's cache and its Pythons between runs with `actions/cache` (check mode).
+      Restored on every event, by exact key on a pull request; saved only by a run that is
+      not a pull request.
+    required: false
+    default: "true"
+  audit-exclude:
+    description: >-
+      Locked packages left out of the audit, separated by spaces: what is not on PyPI and
+      cannot be looked up there (audit mode). The default leaves out Postulo, a git
+      dependency the core audits in its own repository.
+    required: false
+    default: postulo
+
+runs:
+  using: composite
+  steps:
+    - name: Check the inputs and the checkout
+      shell: bash
+      env:
+        MODE: ${{ inputs.mode }}
+        CATALOGUES: ${{ inputs.catalogues }}
+      run: |
+        case "$MODE" in
+          check|audit) ;;
+          *) echo "::error::mode must be check or audit, not '$MODE'"; exit 1 ;;
+        esac
+        # Git refuses a checkout another user owns, as the container's workspace is, until
+        # it is named safe; every git command below (and in the catalogue tool) needs it.
+        git config --global --add safe.directory "$GITHUB_WORKSPACE"
+        # The translation guard compares commits; a shallow checkout gives it one.
+        if [ "$MODE" = check ] && [ "$CATALOGUES" = true ] \
+            && [ "$(git -C "$GITHUB_WORKSPACE" rev-parse --is-shallow-repository)" = true ]; then
+          echo "::error::the catalogue guard reads the history: check out with fetch-depth: 0"
+          exit 1
+        fi
+
+    - name: Install the system libraries
+      if: inputs.mode == 'check' && (inputs.system-packages != '' || inputs.extra-system-packages != '')
+      shell: bash
+      env:
+        PACKAGES: ${{ inputs.system-packages }} ${{ inputs.extra-system-packages }}
+      run: |
+        timeout 5m apt-get update
+        # Split on spaces on purpose: one argument per package.
+        # shellcheck disable=SC2086
+        timeout 5m apt-get install -y --no-install-recommends $PACKAGES
+        rm -rf /var/lib/apt/lists/*
+
+    - name: Install uv
+      shell: bash
+      env:
+        # The one version of uv every plugin installs, and the sha256 of that version's
+        # install.sh, checked before it is run: the script is the trust root for the uv binary
+        # it then fetches, and `curl | sh` ran whatever the address answered
+        # (postulo/postulo#790). The same two values as Postulo's own workflows; README.md
+        # says how to bump them, here and nowhere else in the plugin repositories.
+        UV_VERSION: "0.12.17"
+        UV_INSTALLER_SHA256: "37b82230b28617c6c24fa52364fa28aa37f2aa40c114809a623f6b064a9730e5"
+      run: |
+        curl -LsSf --retry 3 --retry-all-errors --connect-timeout 10 --max-time 120 \
+          "https://astral.sh/uv/${UV_VERSION}/install.sh" -o /tmp/uv-install.sh
+        echo "${UV_INSTALLER_SHA256}  /tmp/uv-install.sh" | sha256sum -c -
+        timeout 5m sh /tmp/uv-install.sh
+        # Called by its path below rather than put on GITHUB_PATH: nothing after this action
+        # inherits a changed PATH, and no step depends on how the runner carries it between
+        # the steps of a composite action.
+        "$HOME/.local/bin/uv" --version
+
+    # uv's cache holds the core's git checkout, every downloaded wheel, and (beside it) the
+    # Python uv fetched: a run whose lock did not change skips the 90 s clone of the core and
+    # the downloads (postulo/postulo#1170, PC1). Restore and save are two steps rather than
+    # `actions/cache` with its post step, so nothing depends on how the runner handles the
+    # post step of an action nested in this one, and so the save can be held back from pull
+    # requests: only a push or a schedule, whose code is already on the repository's own
+    # branches, writes what the next run restores. A pull request restores by exact key alone;
+    # an older cache by prefix only for the other events (as postulo/postulo#827 has it for
+    # the core). `continue-on-error`: a cache that is down costs time and fails nothing.
+    - name: Restore uv's cache
+      id: uv-cache
+      if: inputs.mode == 'check' && inputs.cache == 'true'
+      uses: actions/cache/restore@v4
+      continue-on-error: true
+      with:
+        path: |
+          ~/.cache/uv
+          ~/.local/share/uv/python
+        key: plugin-uv-${{ runner.os }}-${{ inputs.python-version }}-${{ hashFiles('uv.lock') }}
+        restore-keys: ${{ github.event_name != 'pull_request' && format('plugin-uv-{0}-{1}-', runner.os, inputs.python-version) || '' }}
+
+    - name: Install the plugin, Postulo and the test tools
+      if: inputs.mode == 'check'
+      shell: bash
+      env:
+        PYTHON_VERSION: ${{ inputs.python-version }}
+        SYNC_ARGS: ${{ inputs.sync-args }}
+      # --locked: the lock names the Postulo the plugin is tested beside, and a lock that no
+      # longer matches pyproject.toml is a resolution nobody reviewed.
+      run: |
+        # shellcheck disable=SC2086
+        timeout 10m "$HOME/.local/bin/uv" sync --locked --python "$PYTHON_VERSION" $SYNC_ARGS
+
+    - name: Save uv's cache
+      if: >-
+        inputs.mode == 'check' && inputs.cache == 'true'
+        && github.event_name != 'pull_request'
+        && steps.uv-cache.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v4
+      continue-on-error: true
+      with:
+        path: |
+          ~/.cache/uv
+          ~/.local/share/uv/python
+        key: plugin-uv-${{ runner.os }}-${{ inputs.python-version }}-${{ hashFiles('uv.lock') }}
+
+    - name: Lint
+      if: inputs.mode == 'check' && inputs.lint == 'true'
+      shell: bash
+      env:
+        # `uv run` uses the environment the sync built, `sync-args` and all, rather than
+        # bringing it back to the default groups first.
+        UV_NO_SYNC: "1"
+      run: |
+        "$HOME/.local/bin/uv" run ruff check --output-format=full .
+        "$HOME/.local/bin/uv" run ruff format --check .
+
+    - name: Check the catalogues and refuse translations written outside Weblate
+      # Postulo's own catalogue tool, installed with Postulo as a dev dependency; no GNU gettext
+      # in the image. The catalogues are in Weblate's layout, so its pull requests pass
+      # `extract --check` unchanged; `guard` refuses a commit that writes, changes or reviews a
+      # translation unless Weblate made it (postulo/postulo#706).
+      if: inputs.mode == 'check' && inputs.catalogues == 'true'
+      shell: bash
+      env:
+        UV_NO_SYNC: "1"
+        BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+      run: |
+        "$HOME/.local/bin/uv" run postulo-messages extract --check
+        "$HOME/.local/bin/uv" run postulo-messages check
+        "$HOME/.local/bin/uv" run postulo-messages guard --base "$BASE"
+
+    - name: Weblate's pull request leaves the gated languages complete
+      # A commit adds a string with an empty slot; Weblate drafts it by machine, and its pull
+      # request brings the drafts in. A draft counts (postulo/postulo#347).
+      if: inputs.mode == 'check' && inputs.weblate-gate != '' && github.head_ref == 'weblate'
+      shell: bash
+      env:
+        UV_NO_SYNC: "1"
+        LANGUAGES: ${{ inputs.weblate-gate }}
+      run: |
+        # shellcheck disable=SC2086
+        "$HOME/.local/bin/uv" run postulo-messages gate $LANGUAGES
+
+    - name: Compile the catalogues
+      # The .mo files are not committed: `compile` writes them for the tests and the wheel.
+      if: inputs.mode == 'check' && inputs.tests == 'true'
+      shell: bash
+      env:
+        UV_NO_SYNC: "1"
+      run: |
+        "$HOME/.local/bin/uv" run postulo-messages compile
+
+    - name: Test
+      if: inputs.mode == 'check' && inputs.tests == 'true'
+      shell: bash
+      env:
+        UV_NO_SYNC: "1"
+        PYTEST_ARGS: ${{ inputs.pytest-args }}
+      run: |
+        # shellcheck disable=SC2086
+        "$HOME/.local/bin/uv" run pytest $PYTEST_ARGS
+
+    - name: The release gate
+      # The promises a published version must keep: the selected languages' catalogues
+      # complete and the catalogue tool present rather than skipped past.
+      if: inputs.mode == 'check' && inputs.release-gate == 'true'
+      shell: bash
+      env:
+        UV_NO_SYNC: "1"
+      run: |
+        "$HOME/.local/bin/uv" run pytest -m release
+
+    - name: Audit the locked dependencies
+      # The lock rather than an installed environment: the export names every package at its
+      # locked version, so `uvx` runs the auditor on its own, nothing is installed, and pip has
+      # nothing to resolve (`--disable-pip --no-deps`, as the core's audit since
+      # postulo/postulo#1166). `--strict` keeps a dependency that cannot be looked up a
+      # failure; what is not on PyPI at all is named in `audit-exclude`.
+      if: inputs.mode == 'audit'
+      shell: bash
+      env:
+        EXCLUDE: ${{ inputs.audit-exclude }}
+      run: |
+        uv="$HOME/.local/bin/uv"
+        excluded=()
+        for package in $EXCLUDE; do excluded+=(--no-emit-package "$package"); done
+        timeout 5m "$uv" export --no-emit-project "${excluded[@]}" --all-groups --all-extras \
+          --format requirements-txt --no-hashes > /tmp/locked-requirements.txt
+        timeout 10m "$HOME/.local/bin/uvx" pip-audit==2.10.1 --strict --progress-spinner off \
+          --disable-pip --no-deps -r /tmp/locked-requirements.txt
