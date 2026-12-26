@@ -66,6 +66,7 @@ Every input is a string, as the inputs of an action are; the booleans are `"true
 | `release-gate` | `false` | check | Run `pytest -m release` after the tests. |
 | `cache` | `true` | check | Keep uv's cache between runs. |
 | `audit-exclude` | `postulo` | audit | Locked packages left out of the audit because they are not on PyPI. Postulo is a git dependency the core audits itself. Empty for a project that does not depend on Postulo. |
+| `audit-ignore` | `CVE-2026-137940` | audit | Advisories the audit leaves out. The default is Pillow's, which no release fixes and which needs `ImageMath`, unused by Postulo and its plugins; the core makes the same exception until 31 January 2027 (postulo/postulo#1321). |
 
 ## How a plugin uses it
 

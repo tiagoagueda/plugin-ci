@@ -105,6 +105,14 @@ inputs:
       dependency the core audits in its own repository.
     required: false
     default: postulo
+  audit-ignore:
+    description: >-
+      Advisories the audit leaves out, separated by spaces (audit mode). The default is
+      Pillow's CVE-2026-137940: no release fixes it, and it needs `ImageMath`, which neither
+      Postulo nor a plugin uses. The core makes the same exception until 31 January 2027
+      (postulo/postulo#1321); it goes from both as soon as a fixed Pillow is out.
+    required: false
+    default: CVE-2026-137940
 
 runs:
   using: composite
@@ -284,11 +292,14 @@ runs:
       shell: bash
       env:
         EXCLUDE: ${{ inputs.audit-exclude }}
+        IGNORE: ${{ inputs.audit-ignore }}
       run: |
         uv="$HOME/.local/bin/uv"
         excluded=()
         for package in $EXCLUDE; do excluded+=(--no-emit-package "$package"); done
+        ignored=()
+        for advisory in $IGNORE; do ignored+=(--ignore-vuln "$advisory"); done
         timeout 5m "$uv" export --no-emit-project "${excluded[@]}" --all-groups --all-extras \
           --format requirements-txt --no-hashes > /tmp/locked-requirements.txt
         timeout 10m "$HOME/.local/bin/uvx" pip-audit==2.10.1 --strict --progress-spinner off \
-          --disable-pip --no-deps -r /tmp/locked-requirements.txt
+          --disable-pip --no-deps "${ignored[@]}" -r /tmp/locked-requirements.txt
